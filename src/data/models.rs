@@ -28,10 +28,13 @@ pub enum UpgradeType {
     Weapons2,
     Armor1,
     Armor2,
+    Armor3,
     Mobility1,
     Mobility2,
     Harvesting1,
     Harvesting2,
+    Fortify1,
+    Fortify2,
     SiegeEngineering,
 }
 

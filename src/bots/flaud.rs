@@ -20,6 +20,8 @@ const TARGET_WORKERS: usize = 15;
 const TARGET_SCOUTS: usize = 5;
 /// Units a building may have queued before we stop adding more
 const QUEUE_LIMIT: usize = 3;
+// The size of the shared queu for all items to more evenly distribute funding between processes (units, buildilngs, research, etc.)
+// const QUEUE_STACK_SIZE: usize = 10;
 /// Workers needed before we stop training them to save for the first Barracks
 const BARRACKS_AT_WORKERS: usize = 4;
 /// Same as Build in `urgency`. Training is added after the unit commands and
@@ -27,6 +29,28 @@ const BARRACKS_AT_WORKERS: usize = 4;
 const SPAWN_URGENCY: u8 = 3;
 /// Non-worker units ordered before training pauses until a new building completes
 const UNITS_PER_BUILDING: usize = 5;
+/// Trebuchets kept alive or queued; they cost 350 and take 45 ticks, so a few go a long way
+const TARGET_TREBUCHETS: usize = 4;
+/// A worker group this many tiles (Chebyshev) or more from every drop-off asks for a ResourceDepot
+const DEPOT_DIST: i32 = 8;
+/// Share of storage that counts as full: ore past `storage_capacity` is lost, so build a depot first
+const STORAGE_FULL: f32 = 0.9;
+/// Upgrades in the order a TechLab researches them. Each waits for its
+/// prerequisite and for the ore, so a later one never jumps the queue.
+const RESEARCH_ORDER: [UpgradeType; 12] = [
+    UpgradeType::Harvesting1,
+    UpgradeType::SiegeEngineering,
+    UpgradeType::Weapons1,
+    UpgradeType::Armor1,
+    UpgradeType::Harvesting2,
+    UpgradeType::Weapons2,
+    UpgradeType::Armor2,
+    UpgradeType::Mobility1,
+    UpgradeType::Fortify1,
+    UpgradeType::Armor3,
+    UpgradeType::Mobility2,
+    UpgradeType::Fortify2,
+];
 
 // Learning
 /// Reward a scout group earns for each tick it loses nobody
@@ -162,8 +186,7 @@ pub struct Flaud {
     regiments: Vec<BrainGroup>,
     workers: Vec<BrainGroup>,
     armies: Vec<BrainGroup>,
-    /// Always empty for now: `update_groups` doesn't group trebuchets yet and
-    /// nothing produces them. Their saved weights are kept until it does.
+    /// Trebuchet groups, trained at the SiegeWorkshop once SiegeEngineering is researched
     trebuchets: Vec<BrainGroup>,
     building_costs: HashMap<BuildingType, i32>,
     map: MapDto,
@@ -225,14 +248,18 @@ impl Bot for Flaud {
             }
         }
 
-        // Training slots in after Build, so a new Barracks gets the ore first
+        // Research and training slot in after Build, so a new Barracks gets the
+        // ore first. Research spends first, and training gets what's left.
+        let mut ore = s.you.resources;
+        let research = self.research(s, &mut ore);
+        let training = self.spawn_units(s, ore);
         let mut ranked: Vec<(u8, CommandRequest)> = decisions
             .into_iter()
             .filter_map(|(role, i, action, at)| {
                 let c = self.command(action, role, &self.groups(role)[i], at, &maps, s)?;
                 Some((urgency(action), c))
             })
-            .chain(self.spawn_units(s).into_iter().map(|c| (SPAWN_URGENCY, c)))
+            .chain(research.into_iter().chain(training).map(|c| (SPAWN_URGENCY, c)))
             .collect();
         ranked.sort_by_key(|(u, _)| *u);
 
@@ -313,7 +340,7 @@ impl Flaud {
                 UnitType::Worker => (&mut self.workers, Role::Worker),
                 UnitType::Scout => (&mut self.regiments, Role::Scout),
                 UnitType::Soldier | UnitType::Archer => (&mut self.armies, Role::Army),
-                _ => continue,
+                UnitType::Trebuchet => (&mut self.trebuchets, Role::Trebuchet),
             };
             Self::join(groups, u.id, || role.brain(store));
         }
@@ -468,9 +495,39 @@ impl Flaud {
         }
     }
 
-    /// Units to train this tick: workers from the CC, then scouts and an even
-    /// mix of soldiers and archers from wherever the rules say they're made.
-    fn spawn_units(&self, s: &GameStateDto) -> Vec<CommandRequest> {
+    /// Upgrades to start this tick, one per idle research building (the TechLab),
+    /// taken in `RESEARCH_ORDER`. Takes what it spends out of `ore`.
+    fn research(&self, s: &GameStateDto, ore: &mut i32) -> Vec<CommandRequest> {
+        // Done, already underway, or ordered earlier this tick
+        let mut taken: HashSet<UpgradeType> = s.you.upgrades.iter().copied().collect();
+        taken.extend(s.you.researching.iter().map(|r| r.upgrade));
+        taken.extend(s.my_buildings().filter_map(|b| b.research.as_ref()).map(|r| r.upgrade));
+
+        let can_research =
+            |k: BuildingType| self.rules.building(k).is_some_and(|b| b.can_research);
+        let mut orders = Vec::new();
+        for b in s
+            .my_buildings()
+            .filter(|b| b.completed && b.research.is_none() && can_research(b.kind))
+        {
+            let Some(next) = next_upgrade(&self.rules, &s.you.upgrades, &taken) else {
+                break;
+            };
+            // Save up for it rather than skip to something cheaper
+            if *ore < next.cost {
+                break;
+            }
+            *ore -= next.cost;
+            taken.insert(next.kind);
+            orders.push(CommandRequest::research(b.id, next.kind));
+        }
+        orders
+    }
+
+    /// Units to train this tick from `ore`: workers from the CC, then scouts and
+    /// an even mix of soldiers and archers, and trebuchets, from wherever the
+    /// rules say they're made.
+    fn spawn_units(&self, s: &GameStateDto, ore: i32) -> Vec<CommandRequest> {
         // What we have plus what's already queued, so we don't over-order
         let mut count: HashMap<UnitType, usize> = HashMap::new();
         for u in s.my_units() {
@@ -486,7 +543,7 @@ impl Flaud {
         let saving = !has_barracks && workers >= BARRACKS_AT_WORKERS;
 
         // Spend from a running total so one tick can't order more than we can pay for
-        let mut ore = s.you.resources;
+        let mut ore = ore;
         // Non-workers left before we wait for a building; workers are exempt so
         // losing them all mid-pause can't leave nobody to build the next one
         let mut allowed = UNITS_PER_BUILDING.saturating_sub(self.units_since_build);
@@ -530,6 +587,9 @@ impl Flaud {
         }
         if made_here(UnitType::Scout) && n(UnitType::Scout) < TARGET_SCOUTS {
             return Some(UnitType::Scout);
+        }
+        if made_here(UnitType::Trebuchet) && n(UnitType::Trebuchet) < TARGET_TREBUCHETS {
+            return Some(UnitType::Trebuchet);
         }
         // Whichever fighter we have fewer of; ties go to Soldier
         [UnitType::Soldier, UnitType::Archer]
@@ -602,10 +662,10 @@ impl Flaud {
                     let base = enemy_base(s);
                     (base.x, base.y)
                 });
+                // Siege fires on the way, like an army; a plain move would never shoot
                 Some(match role {
-                    Role::Army => CommandRequest::attack_move(ids, x, y),
+                    Role::Army | Role::Trebuchet => CommandRequest::attack_move(ids, x, y),
                     Role::Worker | Role::Scout => CommandRequest::move_to(ids, x, y),
-                    Role::Trebuchet => CommandRequest::move_to(ids, x, y),
                 })
             }
 
@@ -614,13 +674,15 @@ impl Flaud {
                 if s.my_buildings().any(|b| !b.completed) {
                     return None;
                 }
-                let kind = next_building(s);
+                let kind = next_building(s, at);
                 let cost = *self.building_costs.get(&kind)?;
                 if s.you.resources < cost {
                     return None;
                 }
                 let cc = my_cc(s)?;
-                let (x, y) = find_site(&self.map.terrain, s, cc.x, cc.y)?;
+                // A depot goes by the ore this group is mining; everything else by the CC
+                let (cx, cy) = if kind == BuildingType::ResourceDepot { at } else { (cc.x, cc.y) };
+                let (x, y) = find_site(&self.map.terrain, s, cx, cy)?;
                 Some(CommandRequest::build(vec![*ids.first()?], kind, x, y))
             }
         }
@@ -683,7 +745,7 @@ fn average_weights(groups: &[BrainGroup]) -> Option<Vec<[f32; SENSES]>> {
 }
 
 /// One group's reward this tick: +1 per load a worker delivered, +1 per enemy
-/// killed within `R` of an army, `SCOUT_ALIVE` for a scout group that lost
+/// killed within `R` of an army or trebuchet group, `SCOUT_ALIVE` for a scout group that lost
 /// nobody, and -1 per unit lost in every role.
 fn reward(
     role: Role,
@@ -695,12 +757,11 @@ fn reward(
     let lost = g.last.lost(mine) as f32;
     let gain = match role {
         Role::Worker => g.last.delivered(mine) as f32,
-        Role::Army => centroid(&g.ids, s).map_or(0.0, |(x, y)| {
+        Role::Army | Role::Trebuchet => centroid(&g.ids, s).map_or(0.0, |(x, y)| {
             kills.iter().filter(|(kx, ky)| dist(x, y, *kx, *ky) <= R).count() as f32
         }),
         Role::Scout if lost == 0.0 => SCOUT_ALIVE,
         Role::Scout => 0.0,
-        Role::Trebuchet=> 0.0,
     };
     gain - lost
 }
@@ -721,12 +782,48 @@ fn my_cc(s: &GameStateDto) -> Option<&BuildingDto> {
         .find(|b| b.kind == BuildingType::CommandCenter)
 }
 
-fn next_building(s: &GameStateDto) -> BuildingType {
-    if s.my_buildings().any(|b| b.kind == BuildingType::Barracks) {
-        BuildingType::GuardTower
+/// What a worker group at `at` should build next: a Barracks, then a depot if
+/// its ore is far from every drop-off, then the TechLab, then the SiegeWorkshop
+/// once SiegeEngineering is done, then a depot if storage is nearly full, and
+/// GuardTowers after that. Buildings still under construction count as had.
+fn next_building(s: &GameStateDto, at: Loc) -> BuildingType {
+    use BuildingType::*;
+    let have = |k: BuildingType| s.my_buildings().any(|b| b.kind == k);
+    let far_from_drop_off = s
+        .my_buildings()
+        .filter(|b| matches!(b.kind, CommandCenter | ResourceDepot))
+        .all(|b| dist(at.0, at.1, b.x, b.y) >= DEPOT_DIST);
+    let storage_full =
+        s.you.resources as f32 >= STORAGE_FULL * s.you.storage_capacity as f32;
+
+    if !have(Barracks) {
+        Barracks
+    } else if far_from_drop_off {
+        ResourceDepot
+    } else if !have(TechLab) {
+        TechLab
+    } else if s.you.upgrades.contains(&UpgradeType::SiegeEngineering) && !have(SiegeWorkshop) {
+        SiegeWorkshop
+    } else if storage_full {
+        ResourceDepot
     } else {
-        BuildingType::Barracks
+        GuardTower
     }
+}
+
+/// The first upgrade in `RESEARCH_ORDER` that isn't `taken` and whose
+/// prerequisite is done. None once everything is researched or underway, or if
+/// the rules don't list the next one.
+fn next_upgrade<'a>(
+    rules: &'a RulesDto,
+    done: &[UpgradeType],
+    taken: &HashSet<UpgradeType>,
+) -> Option<&'a UpgradeStatsDto> {
+    RESEARCH_ORDER
+        .iter()
+        .filter(|k| !taken.contains(k))
+        .filter_map(|&k| rules.upgrade(k))
+        .find(|u| u.requires.is_none_or(|r| done.contains(&r)))
 }
 
 fn centroid(ids: &[i32], s: &GameStateDto) -> Option<Loc> {
@@ -1207,11 +1304,14 @@ mod flaud_tests {
         s
     }
 
-    /// Open terrain, and costs so a Barracks or GuardTower is affordable at 100.
+    /// Open terrain, and costs so every building is affordable at 100.
     fn builder_bot() -> Flaud {
         let mut b = bot_with_costs(&[
             (BuildingType::Barracks, 100),
             (BuildingType::GuardTower, 80),
+            (BuildingType::TechLab, 100),
+            (BuildingType::ResourceDepot, 50),
+            (BuildingType::SiegeWorkshop, 100),
         ]);
         b.map.terrain = vec![".".repeat(W as usize); H as usize];
         b
@@ -1692,22 +1792,76 @@ mod flaud_tests {
         assert!((3..=6).contains(&dist(c.x.unwrap(), c.y.unwrap(), 20, 10)));
     }
 
-    #[test]
-    fn build_picks_a_tower_once_a_barracks_exists() {
+    /// The building a Build from a group at `at` asks for, in a base with `kinds`
+    fn builds(kinds: &[BuildingType], at: Loc, setup: impl FnOnce(&mut GameStateDto)) -> Option<BuildingType> {
         let mut s = with_cc(world(), 20, 10);
-        s.buildings
-            .push(my_building(501, BuildingType::Barracks, 25, 10));
+        for (i, &k) in kinds.iter().enumerate() {
+            s.buildings.push(my_building(501 + i as i32, k, 25, 10 + i as i32));
+        }
         s.you.resources = 100;
-        let c = cmd(
-            &builder_bot(),
-            Build,
-            Role::Worker,
-            (20, 10),
-            &maps(&[], &[]),
-            &s,
-        )
-        .unwrap();
-        assert_eq!(c.building_type, Some(BuildingType::GuardTower));
+        setup(&mut s);
+        cmd(&builder_bot(), Build, Role::Worker, at, &maps(&[], &[]), &s)?.building_type
+    }
+
+    #[test]
+    fn build_picks_a_techlab_once_a_barracks_exists() {
+        use BuildingType::*;
+        assert_eq!(builds(&[Barracks], (20, 10), |_| ()), Some(TechLab));
+    }
+
+    #[test]
+    fn build_picks_a_tower_once_the_techlab_exists() {
+        use BuildingType::*;
+        assert_eq!(builds(&[Barracks, TechLab], (20, 10), |_| ()), Some(GuardTower));
+    }
+
+    #[test]
+    fn build_picks_the_siege_workshop_after_siege_engineering() {
+        use BuildingType::*;
+        let researched = |s: &mut GameStateDto| s.you.upgrades.push(UpgradeType::SiegeEngineering);
+        assert_eq!(builds(&[Barracks, TechLab], (20, 10), researched), Some(SiegeWorkshop));
+        assert_eq!(
+            builds(&[Barracks, TechLab, SiegeWorkshop], (20, 10), researched),
+            Some(GuardTower),
+            "only one workshop"
+        );
+    }
+
+    #[test]
+    fn build_puts_a_depot_by_ore_far_from_every_drop_off() {
+        use BuildingType::*;
+        let at = (20 + DEPOT_DIST, 10);
+        let mut s = with_cc(world(), 20, 10);
+        s.buildings.push(my_building(501, Barracks, 18, 10));
+        s.you.resources = 100;
+        let c = cmd(&builder_bot(), Build, Role::Worker, at, &maps(&[], &[]), &s).unwrap();
+        assert_eq!(c.building_type, Some(ResourceDepot));
+        assert!(
+            (3..=6).contains(&dist(c.x.unwrap(), c.y.unwrap(), at.0, at.1)),
+            "sited by the group, not the CC: {:?}",
+            target(&c)
+        );
+        // One tile closer and the CC is near enough
+        assert_eq!(builds(&[Barracks], (20 + DEPOT_DIST - 1, 10), |_| ()), Some(TechLab));
+    }
+
+    #[test]
+    fn a_depot_counts_as_a_drop_off() {
+        use BuildingType::*;
+        let at = (20 + DEPOT_DIST, 10);
+        let mut s = with_cc(world(), 20, 10);
+        s.buildings.push(my_building(501, Barracks, 18, 10));
+        s.buildings.push(my_building(502, ResourceDepot, at.0 + 2, 10));
+        s.you.resources = 100;
+        let c = cmd(&builder_bot(), Build, Role::Worker, at, &maps(&[], &[]), &s).unwrap();
+        assert_eq!(c.building_type, Some(TechLab));
+    }
+
+    #[test]
+    fn build_adds_a_depot_when_storage_is_nearly_full() {
+        use BuildingType::*;
+        let full = |s: &mut GameStateDto| s.you.storage_capacity = 100; // 100 of 100 ore
+        assert_eq!(builds(&[Barracks, TechLab], (20, 10), full), Some(ResourceDepot));
     }
 
     #[test]
@@ -1821,7 +1975,7 @@ mod flaud_tests {
     #[test]
     fn cc_trains_a_worker_when_affordable() {
         let s = base(50, vec![cc()], workers(3));
-        let orders = trainer_bot().spawn_units(&s);
+        let orders = trainer_bot().spawn_units(&s, s.you.resources);
         assert_eq!(trained(&orders), vec![(500, UnitType::Worker)]);
         assert_eq!(orders[0].kind, CommandType::Produce);
     }
@@ -1829,7 +1983,7 @@ mod flaud_tests {
     #[test]
     fn nothing_is_trained_without_the_ore() {
         let s = base(49, vec![cc()], workers(3));
-        assert!(trainer_bot().spawn_units(&s).is_empty());
+        assert!(trainer_bot().spawn_units(&s, s.you.resources).is_empty());
     }
 
     #[test]
@@ -1844,7 +1998,7 @@ mod flaud_tests {
             vec![c, barracks(501)],
             workers(TARGET_WORKERS as i32 - 1),
         );
-        let orders = trainer_bot().spawn_units(&s);
+        let orders = trainer_bot().spawn_units(&s, s.you.resources);
         assert!(
             !trained(&orders).contains(&(500, UnitType::Worker)),
             "11 alive + 1 queued is already 12"
@@ -1855,11 +2009,11 @@ mod flaud_tests {
     fn workers_pause_to_save_for_the_first_barracks() {
         let n = BARRACKS_AT_WORKERS as i32;
         let saving = base(1000, vec![cc()], workers(n));
-        assert!(trainer_bot().spawn_units(&saving).is_empty());
+        assert!(trainer_bot().spawn_units(&saving, saving.you.resources).is_empty());
 
         let has_barracks = base(1000, vec![cc(), barracks(501)], workers(n));
         assert!(
-            trained(&trainer_bot().spawn_units(&has_barracks)).contains(&(500, UnitType::Worker))
+            trained(&trainer_bot().spawn_units(&has_barracks, has_barracks.you.resources)).contains(&(500, UnitType::Worker))
         );
     }
 
@@ -1876,7 +2030,7 @@ mod flaud_tests {
             QUEUE_LIMIT
         ];
         let s = base(1000, vec![building, busy], vec![]);
-        assert!(trainer_bot().spawn_units(&s).is_empty());
+        assert!(trainer_bot().spawn_units(&s, s.you.resources).is_empty());
     }
 
     #[test]
@@ -1884,7 +2038,7 @@ mod flaud_tests {
         // Two Barracks want a scout (40) each, but there's only 70
         let s = base(70, vec![barracks(501), barracks(502)], vec![]);
         assert_eq!(
-            trained(&trainer_bot().spawn_units(&s)),
+            trained(&trainer_bot().spawn_units(&s, s.you.resources)),
             vec![(501, UnitType::Scout)]
         );
     }
@@ -1893,9 +2047,179 @@ mod flaud_tests {
     fn units_missing_from_the_rules_are_never_trained() {
         let s = base(1000, vec![cc(), barracks(501)], vec![]);
         assert!(
-            bot().spawn_units(&s).is_empty(),
+            bot().spawn_units(&s, s.you.resources).is_empty(),
             "fixture rules list no units"
         );
+    }
+
+    // --- research ---
+
+    fn upgrade(kind: UpgradeType, cost: i32, requires: Option<UpgradeType>) -> UpgradeStatsDto {
+        UpgradeStatsDto { kind, cost, effect: String::new(), requires, research_ticks: 10 }
+    }
+
+    fn building_stats(kind: BuildingType, can_research: bool) -> BuildingStatsDto {
+        BuildingStatsDto {
+            kind,
+            armor: 0,
+            attack_cooldown: 0,
+            build_work: 10,
+            can_research,
+            cost: 100,
+            damage: 0,
+            is_drop_off: false,
+            max_hp: 100,
+            produces: vec![],
+            range: 0,
+            requires: vec![],
+            storage_bonus: 0,
+            vision: 5,
+        }
+    }
+
+    /// A TechLab that researches, and three upgrades: Harvesting1 (100),
+    /// Harvesting2 (200, needs Harvesting1) and SiegeEngineering (150)
+    fn lab_bot() -> Flaud {
+        use UpgradeType::*;
+        let mut b = trainer_bot();
+        b.rules.buildings = vec![
+            building_stats(BuildingType::TechLab, true),
+            building_stats(BuildingType::Barracks, false),
+        ];
+        b.rules.upgrades = vec![
+            upgrade(Harvesting1, 100, None),
+            upgrade(Harvesting2, 200, Some(Harvesting1)),
+            upgrade(SiegeEngineering, 150, None),
+        ];
+        b
+    }
+
+    fn lab(id: i32) -> BuildingDto {
+        my_building(id, BuildingType::TechLab, 22, 12)
+    }
+
+    fn researched(orders: &[CommandRequest]) -> Vec<(i32, UpgradeType)> {
+        orders
+            .iter()
+            .map(|c| (c.building_id.unwrap(), c.upgrade.unwrap()))
+            .collect()
+    }
+
+    #[test]
+    fn a_techlab_researches_the_first_upgrade_in_order() {
+        let s = base(1000, vec![lab(600)], vec![]);
+        let mut ore = s.you.resources;
+        let orders = lab_bot().research(&s, &mut ore);
+        assert_eq!(researched(&orders), vec![(600, UpgradeType::Harvesting1)]);
+        assert_eq!(orders[0].kind, CommandType::Research);
+        assert_eq!(ore, 900, "the cost comes out of the budget");
+    }
+
+    #[test]
+    fn research_skips_whats_done_or_underway_and_waits_for_prerequisites() {
+        use UpgradeType::*;
+        // Harvesting1 underway, so Harvesting2 can't start yet: SiegeEngineering is next
+        let mut s = base(1000, vec![lab(600)], vec![]);
+        s.you.researching = vec![ResearchDto { building_id: 601, upgrade: Harvesting1, percent: 50 }];
+        assert_eq!(researched(&lab_bot().research(&s, &mut 1000)), vec![(600, SiegeEngineering)]);
+
+        // SiegeEngineering done and Harvesting1 still underway: Harvesting2 waits
+        s.you.upgrades = vec![SiegeEngineering];
+        assert!(lab_bot().research(&s, &mut 1000).is_empty());
+
+        // Once Harvesting1 is done, Harvesting2 can start
+        s.you.researching.clear();
+        s.you.upgrades = vec![Harvesting1, SiegeEngineering];
+        assert_eq!(researched(&lab_bot().research(&s, &mut 1000)), vec![(600, Harvesting2)]);
+    }
+
+    #[test]
+    fn two_labs_research_different_upgrades() {
+        let s = base(1000, vec![lab(600), lab(601)], vec![]);
+        assert_eq!(
+            researched(&lab_bot().research(&s, &mut 1000)),
+            vec![(600, UpgradeType::Harvesting1), (601, UpgradeType::SiegeEngineering)]
+        );
+    }
+
+    #[test]
+    fn research_saves_up_instead_of_skipping_ahead() {
+        // 99 can't pay for Harvesting1 (100); nothing cheaper is started instead
+        let s = base(99, vec![lab(600)], vec![]);
+        assert!(lab_bot().research(&s, &mut 99).is_empty());
+    }
+
+    #[test]
+    fn busy_unfinished_or_non_research_buildings_research_nothing() {
+        let mut busy = lab(600);
+        busy.research = Some(ResearchDto { building_id: 600, upgrade: UpgradeType::Armor1, percent: 10 });
+        let mut building = lab(601);
+        building.completed = false;
+        let s = base(1000, vec![busy, building, barracks(501)], vec![]);
+        assert!(lab_bot().research(&s, &mut 1000).is_empty());
+    }
+
+    #[test]
+    fn research_spends_before_training() {
+        // 100 ore: Harvesting1 takes it all, so the CC can't also train a worker (50)
+        let mut b = lab_bot();
+        let orders = b.decide(&base(100, vec![cc(), lab(600)], vec![]));
+        assert!(orders.iter().any(|c| c.kind == CommandType::Research), "{orders:?}");
+        assert!(!orders.iter().any(|c| c.kind == CommandType::Produce), "{orders:?}");
+    }
+
+    // --- trebuchets ---
+
+    fn workshop(id: i32) -> BuildingDto {
+        my_building(id, BuildingType::SiegeWorkshop, 24, 14)
+    }
+
+    fn siege_bot() -> Flaud {
+        let mut b = trainer_bot();
+        b.rules.units.push(stats(UnitType::Trebuchet, 300, BuildingType::SiegeWorkshop));
+        b
+    }
+
+    #[test]
+    fn a_siege_workshop_trains_trebuchets_up_to_the_target() {
+        let s = base(1000, vec![workshop(700)], vec![]);
+        assert_eq!(
+            trained(&siege_bot().spawn_units(&s, 1000)),
+            vec![(700, UnitType::Trebuchet)]
+        );
+        let full = base(
+            1000,
+            vec![workshop(700)],
+            (1..=TARGET_TREBUCHETS as i32).map(|i| mine(i, UnitType::Trebuchet)).collect(),
+        );
+        assert!(siege_bot().spawn_units(&full, 1000).is_empty());
+    }
+
+    #[test]
+    fn trebuchets_get_their_own_groups_and_brain() {
+        let mut b = bot();
+        b.update_groups(&with_units(vec![mine(1, UnitType::Trebuchet), mine(2, UnitType::Soldier)]));
+        assert_eq!(ids(&b.trebuchets), vec![vec![1]]);
+        assert_eq!(ids(&b.armies), vec![vec![2]]);
+        assert_eq!(b.trebuchets[0].brain.actions, trebuchet_brain().actions);
+    }
+
+    #[test]
+    fn trebuchets_explore_with_attack_move_so_they_fire_on_the_way() {
+        let c = cmd(&bot(), Explore, Role::Trebuchet, (2, 2), &maps(&[], &[(30, 15)]), &world())
+            .unwrap();
+        assert_eq!(c.kind, CommandType::Attack);
+        assert_eq!(target(&c), (30, 15));
+    }
+
+    #[test]
+    fn trebuchets_are_rewarded_for_kills_nearby() {
+        let me = fixtures::state().you.slot;
+        let mut s = with_units(vec![soldier(1, me, 5, 5)]);
+        s.units[0].kind = UnitType::Trebuchet;
+        let g = BrainGroup { ids: vec![1], brain: trebuchet_brain(), mine: vec![], last: Snapshot::default() };
+        let units: HashMap<i32, &UnitDto> = s.my_units().map(|u| (u.id, u)).collect();
+        assert_eq!(reward(Role::Trebuchet, &g, &[(7, 5), (40, 40)], &units, &s), 1.0);
     }
 
     #[test]

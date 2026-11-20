@@ -135,8 +135,9 @@ Each sense neuron and motor neuron is a leaky integrate-and-fire neuron (`src/lo
 | Worker | Workers | Retreat from threat, Gather (drawn to sugar, and always eventually), Build when rich and safe |
 | Army | Soldiers and Archers | Attack threat, Explore toward prey, but never while fighting |
 | Scout | Scouts | Retreat from threat, Explore when calm and sooner toward prey |
+| Trebuchet | Trebuchets | Attack threat and prey, Retreat when threatened and poor, Explore toward prey |
 
-The weights are in `worker_brain`, `army_brain` and `scout_brain` in `src/bots/flaud.rs`.
+The weights are in `worker_brain`, `army_brain`, `scout_brain` and `trebuchet_brain` in `src/bots/flaud.rs`.
 
 ### Learning between matches
 
@@ -156,12 +157,12 @@ The server does the pathfinding, so each action only picks a destination:
 | Attack | attack-move | The hottest threat within `R` of the group (the fight it can feel), or where it stands |
 | Retreat | move | Your CommandCenter, or directly away from the nearby threat if there is no CC |
 | Gather | gather | The nearest deposit with ore left |
-| Explore | attack-move (army), move (scout) | The hottest prey on the whole map, or the enemy start position if no prey is known |
-| Build | build, with one worker | A site 3-6 tiles from your CC (`find_site`). A Barracks first, then GuardTowers, and only if you can afford it |
+| Explore | attack-move (army, trebuchet), move (scout) | The hottest prey on the whole map, or the enemy start position if no prey is known |
+| Build | build, with one worker | A site 3-6 tiles from your CC (`find_site`), or from the group for a ResourceDepot. Order (`next_building`): Barracks, a ResourceDepot if the group is 8+ tiles from every drop-off, TechLab, SiegeWorkshop once SiegeEngineering is researched, a ResourceDepot if storage is 90% full, then GuardTowers. Only if you can afford it |
 
 ### Status
 
-`Flaud::decide` runs the whole pipeline each tick. It also trains units with `spawn_units`: workers from the CC up to 12 (pausing at 6 to save for the first Barracks), then scouts and a soldier/archer mix from each Barracks. Commands are sorted by urgency (Retreat first) and cut to the server's free queue room. Next: tuning the brains against house bots in real matches.
+`Flaud::decide` runs the whole pipeline each tick. It also trains units with `spawn_units`: workers from the CC up to 12 (pausing at 6 to save for the first Barracks), then scouts and a soldier/archer mix from each Barracks, and up to 4 trebuchets from the SiegeWorkshop. Before that, `research` has each idle TechLab start the next upgrade in `RESEARCH_ORDER` (Harvesting1, SiegeEngineering, Weapons1, Armor1, …), waiting for its prerequisite and saving up for it; research spends first and training gets the ore that's left. Commands are sorted by urgency (Retreat first) and cut to the server's free queue room. Next: tuning the brains against house bots in real matches.
 
 ## Changes
 

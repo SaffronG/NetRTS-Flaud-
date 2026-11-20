@@ -1,5 +1,76 @@
 # Changelog
 
+## 2026-11-19 17:37:29 MST — Research, trebuchets, TechLabs and ResourceDepots
+
+Written by Claude on request. `cargo build` clean; `cargo test`: 242 passed, 1 ignored.
+
+The live rules (`GET /api/v1/rules`) say: the TechLab (needs a Barracks) is the only building that can research; the SiegeWorkshop needs a TechLab *and* the `SiegeEngineering` upgrade, and is the only place Trebuchets are trained; a ResourceDepot is a 100-ore drop-off with +750 storage, and ore past storage is lost.
+
+### Added
+
+- `src/bots/flaud.rs`: `Flaud::research` gives each completed, idle building whose rules say `can_research` the next upgrade from `next_upgrade`. It skips upgrades done (`you.upgrades`), underway (`you.researching` or a building's `research`) or ordered earlier this tick, so two TechLabs never research the same thing. If the next one isn't affordable it stops and saves, rather than starting something cheaper.
+- `src/bots/flaud.rs`: `RESEARCH_ORDER` and `next_upgrade`, the first upgrade in that order whose `requires` is already done. Order: Harvesting1, SiegeEngineering, Weapons1, Armor1, Harvesting2, Weapons2, Armor2, Mobility1, Fortify1, Armor3, Mobility2, Fortify2. Cheap economy first, then the trebuchet unlock.
+- `src/bots/flaud.rs`: `TARGET_TREBUCHETS` (4); `next_unit` trains a trebuchet wherever the rules say they're made, after workers and scouts.
+
+### Changed
+
+- `src/bots/flaud.rs` (`decide`): research and training now share one ore budget. `research` spends first and `spawn_units` gets what's left (it now takes `ore: i32` instead of reading `s.you.resources`), so one tick can't spend the same ore on both. Both still rank at `SPAWN_URGENCY`, after Build.
+- `src/bots/flaud.rs` (`update_groups`): Trebuchets join `trebuchets` groups with the trebuchet brain. Before, they were skipped by `_ => continue`, so the trebuchet brain never ran; the match is now exhaustive.
+- `src/bots/flaud.rs` (`next_building`): now takes the group's centre. Before: Barracks, then GuardTowers forever. Now: Barracks → ResourceDepot if the group is far from every drop-off → TechLab → SiegeWorkshop once SiegeEngineering is done → ResourceDepot if storage is nearly full → GuardTower. CommandCenters and ResourceDepots count as drop-offs, finished or not.
+- `src/bots/flaud.rs` (`command`, Build): a ResourceDepot is sited 3–6 tiles from the building group (which is at its ore) instead of from the CC.
+- `src/bots/flaud.rs` (`command`, Explore): trebuchets attack-move like armies. Before it was a plain move, and a moving siege unit never fires.
+- `src/bots/flaud.rs` (`reward`): trebuchet groups earn +1 per enemy killed within `R` of them, like armies. Before they earned only the −1 per loss.
+
+### Math
+
+**Depot distance** (`src/bots/flaud.rs`, `next_building`)
+
+$$\text{depot} \iff \min_{d \in D} \max(|x - x_d|,\, |y - y_d|) \ge \text{DEPOT\_DIST}$$
+
+- $(x, y)$: the worker group's centroid (`at`)
+- $D$: our CommandCenters and ResourceDepots, finished or under construction
+- `DEPOT_DIST`: 8 tiles (new)
+
+A group mining 8+ tiles (Chebyshev) from the nearest drop-off asks for a depot. A worker moves about 1 tile a tick (speed 10 tenths) and mines a load of 10 in 5 ticks at 2 per tick, so at 8 tiles each trip is ~16 ticks walking for 5 mining. A 100-ore depot is 10 loads, so it pays back quickly.
+
+**Storage nearly full** (`src/bots/flaud.rs`, `next_building`)
+
+$$\text{depot} \iff \text{ore} \ge f \cdot C$$
+
+- ore: `s.you.resources`; $C$: `s.you.storage_capacity`
+- $f$: `STORAGE_FULL`, 0.9 (new)
+
+Ore past $C$ is lost, so once the bank is 90% full a depot (+750) comes before more towers.
+
+**Shared budget** (`src/bots/flaud.rs`, `decide`)
+
+$$\text{ore}_{train} = \text{ore} - \sum_{u \in \text{research orders}} \text{cost}_u$$
+
+Training only sees what research left, so the tick's orders never total more than the bank.
+
+**Trebuchet target**: `TARGET_TREBUCHETS` = 4 (new), alive plus queued. At 350 each that's 1400 ore and 45 ticks per trebuchet.
+
+### Tests
+
+- `src/bots/flaud.rs`: `build_picks_a_tower_once_a_barracks_exists` became `build_picks_a_techlab_once_a_barracks_exists`, plus `build_picks_a_tower_once_the_techlab_exists`, `build_picks_the_siege_workshop_after_siege_engineering`, `build_puts_a_depot_by_ore_far_from_every_drop_off` (and not one tile closer), `a_depot_counts_as_a_drop_off` and `build_adds_a_depot_when_storage_is_nearly_full`. `builder_bot` now has costs for every building.
+- `src/bots/flaud.rs` (research): first upgrade in order and its cost leaves the budget; done/underway upgrades are skipped and prerequisites waited for; two labs pick different upgrades; it saves rather than skipping ahead; busy, unfinished or non-research buildings do nothing; `decide` spends on research before training.
+- `src/bots/flaud.rs` (trebuchets): the workshop trains up to `TARGET_TREBUCHETS`; trebuchets get their own groups and brain; Explore is an attack-move; kills nearby are rewarded.
+- The `spawn_units` tests pass `s.you.resources` as the new budget argument.
+
+### Docs
+
+- `README.md`: the trebuchet role, the new build order, the research order and the trebuchet Explore command.
+
+## 2026-11-19 16:57:49 MST — Add new upgrade types so the rules parse again
+
+### Fixed
+
+- `src/data/models.rs`: added `Armor3`, `Fortify1` and `Fortify2` to `UpgradeType`. The server added these upgrades, so its rules response had values the enum didn't have. Serde then failed to parse the whole response and the bot couldn't start. The variants are named exactly as in the spec, because the enum has no `rename_all`.
+
+### Tests
+
+- The live `schema_drift` check now passes with no `[breaking]` lines. Before the fix it flagged these three missing values.
+
 ## 2026-11-02 14:26:15 MST — Share brain_history.csv with Docker
 
 ### Changed
